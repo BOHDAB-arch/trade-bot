@@ -1,12 +1,10 @@
-
-from __future__ import annotations
-
 import asyncio
 import base64
 import html
 import io
 import json
 import logging
+import os
 import sqlite3
 import sys
 import time
@@ -14,86 +12,114 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import ccxt.async_support as ccxt
+import aiohttp
+import ccxt
+import ccxt.async_support as ccxt_async
 import numpy as np
 import pandas as pd
-import aiohttp
+from dotenv import load_dotenv
+
 import matplotlib
 matplotlib.use("Agg")
 from matplotlib.figure import Figure
-from matplotlib.patches import Rectangle
+
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
-from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 # ============================ 1. КОНФІГ ============================
 ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
 
-# --- Налаштування (вписуйте значення прямо тут) ---
-TELEGRAM_TOKEN = "8516062896:AAHnBoowfTOtx7-TM118w5sGJt4KJs5rHGE"
-CHAT_ID = -1006082374724
-# ID адмінів (хто може /pause, /resume, /settings), наприклад {123456789, 987654321}; set() = всі в чаті
-ADMIN_IDS = set()
+TELEGRAM_TOKEN = (os.getenv("TELEGRAM_TOKEN") or "").strip()
+CHAT_ID = int(os.getenv("CHAT_ID") or 0)
+ADMIN_IDS = {int(x) for x in (os.getenv("ADMIN_IDS") or "").replace(" ", "").split(",") if x.strip()}
 
-GEMINI_API_KEY = "AQ.Ab8RN6IiHC1vJZ17Xaj1l5w-aoPoyxLuSgGSbj5pDI8wFkWsyQ"
-GROQ_API_KEY = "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"
-# Grok від xAI: необов'язково, платний API
-XAI_API_KEY = ""
+GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
+XAI_API_KEY = (os.getenv("XAI_API_KEY") or "").strip()
 
-GEMINI_MODEL = "gemini-3.8-flash"
-GROQ_MODEL = "openai/gpt-oss-120b"
-XAI_MODEL = "grok-4.7"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+XAI_MODEL = os.getenv("XAI_MODEL", "grok-2-vision-latest")
+
+GEMINI_FALLBACKS = [
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+]
+GROQ_FALLBACKS = [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+]
+XAI_FALLBACKS = ["grok-2-vision-latest", "grok-2-latest"]
 
 GEMINI_DAILY_LIMIT = 200
 GROQ_DAILY_LIMIT = 500
 XAI_DAILY_LIMIT = 100
 
 TIMEZONE = "Europe/Kyiv"
-
-TOP_N = 40
-MIN_QUOTE_VOLUME = 20_000_000.0
-AI_PER_HOUR = 2  # авто-аналізів на годину, щоб ліміту вистачило на добу
-
-# --- Похідні змінні конфігу ---
-TOKEN = (TELEGRAM_TOKEN or "").strip()
-CHAT_ID = int(CHAT_ID) if CHAT_ID is not None and str(CHAT_ID).strip() else 0
-_raw_admins = (ADMIN_IDS,) if isinstance(ADMIN_IDS, int) else (ADMIN_IDS or ())
-ADMIN_IDS = {int(x) for x in (_raw_admins.split(",") if isinstance(_raw_admins, str) else _raw_admins)
-             if str(x).strip()}
-KEYS = {
-    "gemini": (GEMINI_API_KEY or "").strip(),
-    "groq": (GROQ_API_KEY or "").strip(),
-    "grok": (XAI_API_KEY or "").strip(),
-}
-MODELS = {"gemini": GEMINI_MODEL, "groq": GROQ_MODEL, "grok": XAI_MODEL}
-DAILY_LIMIT = {"gemini": int(GEMINI_DAILY_LIMIT), "groq": int(GROQ_DAILY_LIMIT), "grok": int(XAI_DAILY_LIMIT)}
-MIN_INTERVAL = {"gemini": 7.0, "groq": 30.0, "grok": 3.0}
 TZ = ZoneInfo(TIMEZONE)
 
+TOP_N = 40
+BINGX_TOP_N = 20
+MIN_QUOTE_VOLUME = 20_000_000.0
+AI_PER_HOUR = 2
+
+TOKEN = TELEGRAM_TOKEN
+KEYS = {"gemini": GEMINI_API_KEY, "groq": GROQ_API_KEY, "grok": XAI_API_KEY}
+MODELS = {"gemini": GEMINI_MODEL, "groq": GROQ_MODEL, "grok": XAI_MODEL}
+FALLBACKS = {"gemini": GEMINI_FALLBACKS, "groq": GROQ_FALLBACKS, "grok": XAI_FALLBACKS}
+DAILY_LIMIT = {"gemini": GEMINI_DAILY_LIMIT, "groq": GROQ_DAILY_LIMIT, "grok": XAI_DAILY_LIMIT}
+MIN_INTERVAL = {"gemini": 7.0, "groq": 30.0, "grok": 3.0}
+
+# --- Топіки ---
+# Сильні: OKX -> 2, BingX -> 4
+# Скальпи (50/50) і слабкі: усі -> 1161
+SCALP_THREAD = 1161
+
 EXCHANGES = {
-    "okx": {"label": "OKX", "signals": 2, "results": 6},
-    "bingx": {"label": "BingX", "signals": 4, "results": 8},
+    "okx": {"label": "OKX", "signals": 2, "results": 2},
+    "bingx": {"label": "BingX", "signals": 4, "results": 4},
 }
+
 BASE_COINS = ["BTC", "ETH", "SOL", "TON", "DOGE", "XRP", "ADA", "AVAX", "LINK", "DOT",
               "BNB", "SUI", "NEAR", "APT", "ARB", "OP", "LTC", "PEPE", "WIF", "INJ"]
+
 SCAN_SEC = 60
 TRACK_SEC = 20
 MAX_AI_PER_CYCLE = 2
 REANALYZE_SEC = 2700
 ENTRY_TTL = 3 * 3600
 ACTIVE_TTL = 24 * 3600
-WEAK_TTL = 4 * 3600  # слабкий сигнал це швидка угода, довго не тримаємо
+WEAK_TTL = 4 * 3600
+SCALP_TTL = 45 * 60
+SCALP_MIN_RR = 0.7
+SCALP_MAX_SL_ATR = 1.0
+SCALP_TP_MAX_ATR = 0.8
+
 DAILY_HOUR = 23
 MIN_RR_MAIN = 1.5
 MIN_RR_TP1 = 0.8
 MAX_SL_PCT = 3.5
 FEE, SLIP = 0.0005, 0.0002
+
 STRONG_OPEN = ("SELECT 1 FROM signals WHERE ex=? AND symbol=? AND closed IS NULL "
                "AND data NOT LIKE '%\"weak\": true%'")
 ANY_OPEN = "SELECT 1 FROM signals WHERE ex=? AND symbol=? AND closed IS NULL"
+
 TF_SEC = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}
 TF_BARS = {"5m": 400, "15m": 900, "30m": 600, "1h": 900, "4h": 700, "1d": 400}
 COLS = ["ts", "open", "high", "low", "close", "volume"]
@@ -103,9 +129,12 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                    handlers=[logging.StreamHandler(sys.stdout),
-                              logging.FileHandler(ROOT / "bot.log", encoding="utf-8")])
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout),
+              logging.FileHandler(ROOT / "bot.log", encoding="utf-8")],
+)
 log = logging.getLogger("gg")
 
 
@@ -159,14 +188,29 @@ class DB:
 class Market:
     def __init__(self, ex_id):
         self.id = ex_id
-        opts = {"enableRateLimit": True, "timeout": 20000, "options": {"defaultType": "swap"}}
+        opts = {"enableRateLimit": True, "timeout": 20000,
+                "options": {"defaultType": "swap"}}
         if ex_id == "bingx":
-            opts["rateLimit"] = 400  # спокійний темп для BingX (~2.5 запити/с)
-        self.ex = getattr(ccxt, ex_id)(opts)
+            opts["rateLimit"] = 2000  # 1 запит / 2 сек
+        self.ex = getattr(ccxt_async, ex_id)(opts)
         self.cache = {}
-        self.sem = asyncio.Semaphore(1 if ex_id == "bingx" else 4)
+        self.sem = asyncio.Semaphore(1)
         self.cooldown_until = 0.0
         self.symbols, self.volumes, self.symbols_at = [], {}, 0
+        # Жорсткий ліміт для BingX: 1 запит / 2 сек
+        self.min_gap = 2.0 if ex_id == "bingx" else 0.0
+        self._gate_lock = asyncio.Lock()
+        self._last_call = 0.0
+
+    async def _gate(self):
+        """Гарантує, що між запитами >= min_gap секунд (для BingX)."""
+        if self.min_gap <= 0:
+            return
+        async with self._gate_lock:
+            wait = self.min_gap - (time.time() - self._last_call)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_call = time.time()
 
     def _backoff(self, attempt, err):
         headers = {str(k).lower(): v for k, v in (self.ex.last_response_headers or {}).items()}
@@ -175,6 +219,8 @@ class Market:
             wait = float(retry_after) if retry_after else 4.0 * (attempt + 1)
         except ValueError:
             wait = 4.0 * (attempt + 1)
+        if self.id == "bingx":
+            wait = max(wait, 6.0 * (attempt + 1))
         self.cooldown_until = max(self.cooldown_until, time.time() + wait)
         rl_headers = {k: v for k, v in headers.items() if "retry" in k or "limit" in k or "reset" in k}
         log.warning("%s пауза %.1f с (%s) · headers=%s", self.id, wait, safe_error(err), rl_headers or "немає")
@@ -185,6 +231,7 @@ class Market:
             wait_cd = self.cooldown_until - time.time()
             if wait_cd > 0:
                 await asyncio.sleep(wait_cd)
+            await self._gate()
             try:
                 async with self.sem:
                     return await fn(*args)
@@ -199,7 +246,6 @@ class Market:
                 await asyncio.sleep(self._backoff(attempt, e))
 
     async def history(self, symbol, tf, since_ms):
-        """Посторінкове завантаження без пропусків."""
         step, rows, cursor = TF_SEC[tf] * 1000, [], int(since_ms)
         limit = 1000 if self.id == "bingx" else 100
         for _ in range(40):
@@ -214,7 +260,6 @@ class Market:
         return rows
 
     async def candles(self, symbol, tf, closed_only=False):
-        """Повертає (DataFrame лише закритих свічок з індикаторами, поточна ціна)."""
         step, n = TF_SEC[tf] * 1000, TF_BARS[tf]
         old = self.cache.get((symbol, tf))
         now_ms = time.time() * 1000
@@ -224,7 +269,7 @@ class Market:
         else:
             since = old[-1][0] if old else now_ms - (n + 2) * step
             rows = await self.history(symbol, tf, since)
-            if not rows and not old:  # монета молодша за потрібну історію
+            if not rows and not old:
                 rows = await self.call(self.ex.fetch_ohlcv, symbol, tf, None, 300)
             merged = {r[0]: r for r in (old or []) + (rows or [])}
             data = [merged[k] for k in sorted(merged)][-n:]
@@ -251,7 +296,8 @@ class Market:
             m = self.ex.markets.get(s, {})
             if m.get("swap") and m.get("linear") and m.get("quote") == "USDT" and m.get("active") is not False:
                 vols[s] = float(t.get("quoteVolume") or (t.get("baseVolume") or 0) * (t.get("last") or 0))
-        top = sorted((s for s in vols if vols[s] >= MIN_QUOTE_VOLUME), key=vols.get, reverse=True)[:TOP_N]
+        top_n = BINGX_TOP_N if self.id == "bingx" else TOP_N
+        top = sorted((s for s in vols if vols[s] >= MIN_QUOTE_VOLUME), key=vols.get, reverse=True)[:top_n]
         extra = [f"{c}/USDT:USDT" for c in BASE_COINS + watch]
         self.symbols = list(dict.fromkeys(top + [s for s in extra if s in vols]))
         self.volumes, self.symbols_at = vols, time.time()
@@ -291,12 +337,11 @@ def indicators(df, tf):
     mid, std = c.rolling(20).mean(), c.rolling(20).std()
     df["bb_up"], df["bb_lo"] = mid + 2 * std, mid - 2 * std
     df["hvol"] = np.log(c / c.shift()).rolling(30).std() * 100
-    if TF_SEC[tf] <= 3600:  # денний VWAP, скидається о 00:00 UTC
+    if TF_SEC[tf] <= 3600:
         day = (df.ts // 86_400_000).astype(int)
         df["vwap"] = (tp * v).groupby(day).cumsum() / v.groupby(day).cumsum().replace(0, np.nan)
     else:
         df["vwap"] = np.nan
-    # Supertrend (10, 3)
     atr10 = rma(tr, 10).to_numpy()
     hl2, close = ((h + l) / 2).to_numpy(), c.to_numpy()
     upper, lower = hl2 + 3 * atr10, hl2 - 3 * atr10
@@ -313,7 +358,6 @@ def indicators(df, tf):
 
 # ============================ 5. СТРУКТУРА РИНКУ ============================
 def structure(df, k=3):
-    """Свінги, HH/HL/LH/LL, BOS/CHoCH по ЗАКРИТТЮ, sweep, ретест, FVG, ліквідність, S/R."""
     d = df.tail(300).reset_index(drop=True)
     h, l, c, a = d.high.to_numpy(), d.low.to_numpy(), d.close.to_numpy(), d.atr.to_numpy()
     n = len(d)
@@ -322,11 +366,10 @@ def structure(df, k=3):
     broken = {"H": True, "L": True}
     trend = 0
     for j in range(n):
-        i = j - k  # свінг підтверджується лише через k свічок
+        i = j - k
         if i >= k:
             for kind, arr, sign in (("H", h, 1), ("L", l, -1)):
                 win = arr[i - k:i + k + 1] * sign
-                # з рівних сусідніх екстремумів беремо перший
                 if win[k] > win[:k].max() and win[k] >= win[k + 1:].max():
                     prev = last[kind]
                     label = kind
@@ -343,15 +386,17 @@ def structure(df, k=3):
                 events.append((j, "CHoCH" if trend == -s else "BOS", s, level))
                 trend, broken[kind] = s, True
             elif (wick[j] - level) * s > 0.1 * a[j] and (c[j] - level) * s < 0:
-                sweeps.append((j, -s, level))  # прокол і повернення
-    atr = float(a[-1])
+                sweeps.append((j, -s, level))
+    atr = float(a[-1]) if not np.isnan(a[-1]) else 0.0
+    if atr <= 0:
+        atr = float(np.nanmean(a)) or 1e-9
     highs = [x for x in swings if x[2] == "H"]
     lows = [x for x in swings if x[2] == "L"]
     bias = 0
     if highs and lows:
         pair = (highs[-1][3], lows[-1][3])
         bias = 1 if pair == ("HH", "HL") else -1 if pair == ("LH", "LL") else 0
-    if events and events[-1][0] >= n - 8:  # свіже підтверджене пробиття важливіше
+    if events and events[-1][0] >= n - 8:
         bias = events[-1][2]
 
     retest = None
@@ -406,8 +451,9 @@ def poc(df, bins=40):
 
 
 def level_table(frames, structs, price):
-    """Єдиний список реальних рівнів. ШІ обирає лише ID з нього, тому не може вигадати ціну."""
     atr = float(frames["15m"].atr.iloc[-1])
+    if np.isnan(atr) or atr <= 0:
+        atr = float(frames["15m"].atr.dropna().iloc[-1]) if frames["15m"].atr.notna().any() else 1e-9
     raw = []
     for tf, weight in (("4h", 4), ("1h", 3), ("15m", 2)):
         if tf not in structs:
@@ -417,7 +463,8 @@ def level_table(frames, structs, price):
         raw += [(p, f"{tf} equal highs", weight + 2) for p in s["eqh"]]
         raw += [(p, f"{tf} equal lows", weight + 2) for p in s["eql"]]
         raw += [((g["lo"] + g["hi"]) / 2, f"{tf} FVG", weight) for g in s["fvg"]]
-        raw += [(float(row[e]), f"{tf} {e.upper()}", weight) for e in ("ema21", "ema50", "ema200")]
+        raw += [(float(row[e]), f"{tf} {e.upper()}", weight) for e in ("ema21", "ema50", "ema200")
+                if not np.isnan(row[e])]
     last = frames["15m"].iloc[-1]
     if not np.isnan(last.vwap):
         raw.append((float(last.vwap), "VWAP", 3))
@@ -428,7 +475,7 @@ def level_table(frames, structs, price):
 
     merged = []
     for p, src, w in sorted(raw):
-        if abs(p - price) > 15 * atr:
+        if np.isnan(p) or abs(p - price) > 15 * atr:
             continue
         if merged and p - merged[-1][0] <= 0.25 * atr:
             if w > merged[-1][2]:
@@ -445,7 +492,7 @@ def render(df, st, title, plan=None):
     d = df.tail(120).reset_index(drop=True)
     offset = st["n"] - len(d)
     n = len(d)
-    fig = Figure(figsize=(12, 7.5), dpi=110, facecolor="#0f1419")
+    fig = Figure(figsize=(12, 7.5), dpi=100, facecolor="#0f1419")
     ax, vx = fig.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [4, 1]})
     up, dn = "#26a69a", "#ef5350"
     for axis in (ax, vx):
@@ -465,13 +512,14 @@ def render(df, st, title, plan=None):
     lo, hi = d.low.min(), d.high.max()
     pad = (hi - lo) * 0.15
     near = lambda p: lo - pad <= p <= hi + pad
+    atr_last = float(d.atr.iloc[-1]) if not np.isnan(d.atr.iloc[-1]) else 0.0
     for p, touches in st["sr"]:
         if touches >= 2 and near(p):
             ax.axhline(p, color="#90a4ae", lw=0.6, alpha=0.6)
             ax.text(n + 1, p, f"S/R {p:g}", color="#90a4ae", fontsize=7, va="center")
     for p in st["eqh"] + st["eql"]:
-        if near(p):
-            ax.axhspan(p - d.atr.iloc[-1] * 0.1, p + d.atr.iloc[-1] * 0.1, color="#ffd54f", alpha=0.12)
+        if near(p) and atr_last > 0:
+            ax.axhspan(p - atr_last * 0.1, p + atr_last * 0.1, color="#ffd54f", alpha=0.12)
             ax.text(1, p, "liquidity", color="#ffd54f", fontsize=7)
     for g in st["fvg"]:
         if near(g["lo"]):
@@ -504,7 +552,6 @@ def render(df, st, title, plan=None):
 
 # ============================ 7. СКАНЕР ============================
 def screen(df, st):
-    """Дешевий відбір кандидатів. Напрямок тут лише підказка: вирішує ШІ."""
     x, n = df.iloc[-1], st["n"]
     hits = []
     for j, name, s, _ in st["events"]:
@@ -553,9 +600,11 @@ Return JSON only:
 DATA:
 {data}"""
 
-ROLES = {"gemini": "visual chart analyst: structure, formations, false breakouts, key levels.",
-         "groq": "technical data analyst: check numbers, contradictions, entry/stop/target logic.",
-         "grok": "independent reviewer: look for the alternative scenario and hidden risks."}
+ROLES = {
+    "gemini": "visual chart analyst: structure, formations, false breakouts, key levels.",
+    "groq": "technical data analyst: check numbers, contradictions, entry/stop/target logic.",
+    "grok": "independent reviewer: look for the alternative scenario and hidden risks.",
+}
 
 
 class AI:
@@ -579,25 +628,26 @@ class AI:
             return (f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     {"x-goog-api-key": KEYS[p]},
                     {"contents": [{"parts": parts + [{"text": prompt}]}],
-                     "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 4096,
-                                          "thinkingConfig": {"thinkingLevel": "low"}}})
+                     "generationConfig": {"responseMimeType": "application/json",
+                                          "maxOutputTokens": 4096,
+                                          "temperature": 0.2,
+                                          "thinkingConfig": {"thinkingBudget": 0}}})
         content = prompt
         if p == "grok":
             content = [{"type": "text", "text": prompt}] + [
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(i).decode()}}
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64," + base64.b64encode(i).decode()}}
                 for i in images]
         body = {"model": model, "messages": [{"role": "user", "content": content}],
                 "response_format": {"type": "json_object"}}
         if p == "groq":
-            body |= {"reasoning_effort": "low", "include_reasoning": False, "max_completion_tokens": 1500}
+            body |= {"max_completion_tokens": 3000}
         url = ("https://api.groq.com/openai/v1/chat/completions" if p == "groq"
                else "https://api.x.ai/v1/chat/completions")
         return url, {"Authorization": f"Bearer {KEYS[p]}"}, body
 
     async def ask(self, p, prompt, images=()):
-        """JSON-відповідь моделі або None. Помилка однієї моделі не зупиняє інші."""
-        gemini_fallbacks = [MODELS["gemini"], "gemini-3.7-flash", "gemini-3.5-flash-lite"]
-        candidates = list(dict.fromkeys(gemini_fallbacks)) if p == "gemini" else [MODELS[p], MODELS[p]]
+        candidates = list(dict.fromkeys(FALLBACKS.get(p, [MODELS[p]])))
         async with self.locks[p]:
             for idx, model in enumerate(candidates):
                 if p not in self.available():
@@ -611,8 +661,11 @@ class AI:
                                                  timeout=aiohttp.ClientTimeout(total=60)) as r:
                         if r.status != 200:
                             self.status[p] = f"HTTP {r.status}"
-                            log.warning("%s (%s) HTTP %s: %s", p, model, r.status, (await r.text())[:200])
-                            if r.status in (429, 500, 502, 503) and idx < len(candidates) - 1:
+                            err_text = await r.text()
+                            log.warning("%s (%s) HTTP %s: %s", p, model, r.status, err_text[:200])
+                            retry = (r.status in (429, 500, 502, 503) or
+                                     (r.status == 400 and "json_validate_failed" in err_text))
+                            if retry and idx < len(candidates) - 1:
                                 await asyncio.sleep(5)
                                 continue
                             return None
@@ -624,7 +677,7 @@ class AI:
                     else:
                         text = data["choices"][0]["message"]["content"]
                     obj = json.loads(text[text.index("{"):text.rindex("}") + 1])
-                    self.status[p] = f"працює ({model})" if p == "gemini" else "працює"
+                    self.status[p] = f"працює ({model})"
                     return obj
                 except Exception as e:
                     self.status[p] = type(e).__name__
@@ -641,18 +694,20 @@ def parse_opinion(raw):
         return None
     if not 0 <= conf <= 100:
         return None
+    entry_type = str(raw.get("entry_type", "")).upper()
+    if entry_type not in ("MARKET", "PULLBACK", "RETEST", "BREAKOUT"):
+        entry_type = "MARKET"
     targets = raw.get("targets") if isinstance(raw.get("targets"), list) else []
     lean = raw["direction"] if raw["direction"] != "NO_TRADE" else raw.get("lean")
     return {"direction": raw["direction"], "confidence": int(conf),
             "lean": lean if lean in ("LONG", "SHORT") else None,
-            "entry_type": str(raw.get("entry_type", "")), "entry": str(raw.get("entry")),
+            "entry_type": entry_type, "entry": str(raw.get("entry")),
             "stop": str(raw.get("stop")), "targets": [str(t) for t in targets][:3],
             **{k: str(raw.get(k, ""))[:300] for k in ("why", "why_not_opposite", "risks")}}
 
 
 # ============================ 9. ENTRY / SL / TP ============================
 def build_plan(op, levels, price, atr):
-    """Перевіряє ідею ШІ кодом. Повертає (plan, None) або (None, причина)."""
     s = 1 if op["direction"] == "LONG" else -1
     kind = op["entry_type"]
     if kind == "MARKET":
@@ -673,7 +728,7 @@ def build_plan(op, levels, price, atr):
     else:
         return None, "некоректний тип або рівень входу"
 
-    ref = hi if s == 1 else lo  # найгірша ціна входу
+    ref = hi if s == 1 else lo
     if op["stop"] not in levels:
         return None, "немає рівня інвалідації"
     sl = levels[op["stop"]]["price"] - s * 0.25 * atr
@@ -702,7 +757,6 @@ def build_plan(op, levels, price, atr):
 
 # ============================ 10. КОНСЕНСУС І ОЦІНКА ============================
 def consensus(opinions, levels, price, atr):
-    """Не голосування: враховує конфлікт, впевненість і чи проходить план перевірку кодом."""
     if not opinions:
         return None, "жодна ШІ-модель не відповіла"
     strong = {o["direction"] for o in opinions.values()
@@ -727,9 +781,9 @@ def consensus(opinions, levels, price, atr):
     return None, reason
 
 
-def weak_plan(opinions, levels, price, atr):
-    """Слабкий сценарій: вхід зараз, одна близька ціль, обов'язковий SL."""
-    leans = [(o["direction"] != "NO_TRADE", o["confidence"], p, o) for p, o in opinions.items() if o["lean"]]
+def weak_plan(opinions, levels, price, atr, scalp=False):
+    leans = [(o["direction"] != "NO_TRADE", o["confidence"], p, o)
+             for p, o in opinions.items() if o["lean"]]
     if not leans:
         return None
     _, conf, author, best = max(leans, key=lambda x: x[:2])
@@ -737,6 +791,40 @@ def weak_plan(opinions, levels, price, atr):
     s = 1 if side == "LONG" else -1
     lo, hi = price - 0.15 * atr, price + 0.15 * atr
     ref = hi if s == 1 else lo
+
+    if scalp:
+        stops = []
+        for v in levels.values():
+            sl = v["price"] - s * 0.15 * atr
+            d = (ref - sl) * s
+            if 0.5 * atr <= d <= SCALP_MAX_SL_ATR * atr:
+                stops.append((d, sl, v["source"]))
+        if not stops:
+            sl = ref - s * 0.7 * atr
+            stops = [(0.7 * atr, sl, "0.7 ATR")]
+        risk, sl, sl_src = min(stops)
+        min_gain = max(0.4 * atr, 4 * (FEE + SLIP) * ref)
+        targets = []
+        for v in levels.values():
+            tp = v["price"] - s * 0.05 * atr
+            d = (tp - ref) * s
+            if min_gain <= d <= SCALP_TP_MAX_ATR * atr:
+                targets.append((d, tp, v["source"]))
+        if not targets:
+            tp = ref + s * 0.6 * atr
+            targets = [(0.6 * atr, tp, "0.6 ATR")]
+        gain, tp, tp_src = min(targets)
+        rr = gain / risk
+        if rr < SCALP_MIN_RR:
+            return None
+        agree = [p for p, o in opinions.items() if o["lean"] == side]
+        return {"kind": "MARKET", "entry_lo": lo, "entry_hi": hi, "sl": sl, "tps": [tp],
+                "rr": [round(rr, 2)], "tp_src": [tp_src], "sl_src": sl_src, "side": side,
+                "author": author, "agree": agree, "ai_conf": conf,
+                "no_trade": len(opinions) - len(agree),
+                "why": best["why"], "why_not": best["why_not_opposite"],
+                "risks": best["risks"], "scalp": True}
+
     stops = []
     for v in levels.values():
         sl = v["price"] - s * 0.25 * atr
@@ -745,17 +833,22 @@ def weak_plan(opinions, levels, price, atr):
     risk, sl, sl_src = min(stops) if stops else (1.5 * atr, ref - s * 1.5 * atr, "1.5 ATR")
     if risk / ref * 100 > MAX_SL_PCT:
         return None
-    min_gain = max(0.6 * atr, 6 * (FEE + SLIP) * ref)  # ціль має покривати комісії
+    min_gain = max(0.6 * atr, 6 * (FEE + SLIP) * ref)
     targets = []
     for v in levels.values():
         tp = v["price"] - s * 0.05 * atr
         if min_gain <= (tp - ref) * s <= 1.5 * atr:
             targets.append(((tp - ref) * s, tp, v["source"]))
-    gain, tp, tp_src = min(targets) if targets else (max(atr, min_gain), ref + s * max(atr, min_gain), "1 ATR")
+    gain, tp, tp_src = min(targets) if targets else (
+        max(atr, min_gain), ref + s * max(atr, min_gain), "1 ATR")
+    rr = gain / risk
+    if rr < MIN_RR_TP1:
+        return None
     agree = [p for p, o in opinions.items() if o["lean"] == side]
     return {"kind": "MARKET", "entry_lo": lo, "entry_hi": hi, "sl": sl, "tps": [tp],
-            "rr": [round(gain / risk, 2)], "tp_src": [tp_src], "sl_src": sl_src, "side": side,
-            "author": author, "agree": agree, "ai_conf": conf, "no_trade": len(opinions) - len(agree),
+            "rr": [round(rr, 2)], "tp_src": [tp_src], "sl_src": sl_src, "side": side,
+            "author": author, "agree": agree, "ai_conf": conf,
+            "no_trade": len(opinions) - len(agree),
             "why": best["why"], "why_not": best["why_not_opposite"], "risks": best["risks"]}
 
 
@@ -767,7 +860,7 @@ def quality(plan, frames, structs, btc_bias, cand):
     mtf = sum(w * (1 if biases.get(t) == s else 0.5 if biases.get(t, 0) == 0 else 0)
               for t, w in weights.items()) / sum(weights.values())
     reversal = cand["setup"] in ("REVERSAL", "SWEEP") and cand["side"] == s
-    families = [  # по одному балу на незалежну групу, а не на кожен індикатор
+    families = [
         (x.ema21 - x.ema50) * s > 0 or x.supertrend == s,
         (x.rsi - 50) * s > 0 or x.macd_hist * s > 0,
         x.adx >= 18]
@@ -785,17 +878,18 @@ def quality(plan, frames, structs, btc_bias, cand):
     total = sum(parts.values())
     counter = biases.get("1h") == -s and biases.get("4h") == -s
     if parts["Обсяг"] == 0:
-        return total, parts, "замало обсягу", counter
+        return 0, parts, "замало обсягу", counter
     if parts["Дані"] < 3:
-        return total, parts, "неякісні дані", counter
+        return 0, parts, "неякісні дані", counter
     if counter and len(plan["agree"]) < 2 and plan["ai_conf"] < 75:
-        return total, parts, "контртренд без сильного підтвердження", counter
+        return 0, parts, "контртренд без сильного підтвердження", counter
+    if plan["rr"][0] < MIN_RR_TP1 and not plan.get("scalp"):
+        return 0, parts, f"R:R TP1 {plan['rr'][0]} нижче мінімуму", counter
     return total, parts, None, counter
 
 
 # ============================ 11. СУПРОВІД СИГНАЛІВ ============================
 def result_r(sig, tps, hits, exit_price):
-    """R за умови рівних часток на кожен TP, з комісіями і прослизанням."""
     s = 1 if sig["side"] == "LONG" else -1
     fill, risk = sig["fill"], abs(sig["fill"] - sig["sl"])
     gross = sum((t - fill) * s for t in tps[:hits]) + (len(tps) - hits) * (exit_price - fill) * s
@@ -803,11 +897,13 @@ def result_r(sig, tps, hits, exit_price):
 
 
 def advance(sig, candles):
-    """Обробляє кожну закриту 1m свічку по порядку. Змінює sig, повертає список подій."""
     events = []
     s = 1 if sig["side"] == "LONG" else -1
     tps = json.loads(sig["tps"])
-    ttl = WEAK_TTL if json.loads(sig.get("data") or "{}").get("weak") else ACTIVE_TTL
+    d = json.loads(sig.get("data") or "{}")
+    ttl = (SCALP_TTL if d.get("scalp")
+           else WEAK_TTL if d.get("weak")
+           else ACTIVE_TTL)
 
     def close(status, ts, r=None):
         sig.update(status=status, closed=ts / 1000, r=r)
@@ -830,17 +926,18 @@ def advance(sig, candles):
                 elif (c - trigger) * s >= 0 and (c - limit) * s <= 0:
                     sig.update(entry_ts=int(ts), fill=c, status="ACTIVE")
                     events.append("ENTRY")
-                continue  # вхід на закритті, решта свічки вже позаду
+                continue
             edge = sig["entry_hi"] if s == 1 else sig["entry_lo"]
             if (o - sig["sl"]) * s <= 0:
                 close("INVALIDATED", ts)
             elif (worst - edge) * s <= 0:
-                sig.update(entry_ts=int(ts), fill=min(o, edge) if s == 1 else max(o, edge), status="ACTIVE")
+                sig.update(entry_ts=int(ts), fill=min(o, edge) if s == 1 else max(o, edge),
+                           status="ACTIVE")
                 events.append("ENTRY")
                 if (worst - sig["sl"]) * s <= 0:
                     close("SL", ts, result_r(sig, tps, 0, sig["sl"]))
             elif (best - tps[0]) * s >= 0:
-                close("INVALIDATED", ts)  # ціна пішла до цілі без нас
+                close("INVALIDATED", ts)
             continue
         if (ts - sig["entry_ts"]) / 1000 > ttl:
             close("EXPIRED", ts, result_r(sig, tps, sig["hits"], o))
@@ -848,7 +945,7 @@ def advance(sig, candles):
         stopped = (worst - sig["sl"]) * s <= 0
         reached = sig["hits"] < len(tps) and (best - tps[sig["hits"]]) * s >= 0
         if stopped and reached:
-            close("AMBIGUOUS", ts)  # порядок у межах 1m невідомий
+            close("AMBIGUOUS", ts)
         elif stopped:
             close("SL", ts, result_r(sig, tps, sig["hits"], sig["sl"]))
         else:
@@ -864,13 +961,14 @@ def advance(sig, candles):
 def threat_score(df, st1h, sig):
     s = 1 if sig["side"] == "LONG" else -1
     x, p = df.iloc[-1], df.iloc[-2]
+    atr = x.atr if not np.isnan(x.atr) else 0.0
     checks = [
         ((x.close - x.ema21) * s < 0 <= (p.close - p.ema21) * s, "ціна перетнула EMA21 проти позиції"),
         ((x.rsi - (50 + 5 * s)) * s < 0 <= (p.rsi - (50 + 5 * s)) * s, f"RSI {x.rsi:.0f} втратив імпульс"),
-        ((x.ema21 - df.ema21.iloc[-3]) * s / x.atr < -0.1, "EMA21 загинається проти позиції"),
+        ((x.ema21 - df.ema21.iloc[-3]) * s / max(atr, 1e-9) < -0.1, "EMA21 загинається проти позиції"),
         (st1h["bias"] != s, f"1h структура: {NAMES[st1h['bias']]}"),
         ((x.close - x.open) * s < 0 and x.rvol > 1.2, f"свічка проти позиції з обсягом {x.rvol:.1f}x"),
-        ((x.close - sig["sl"]) * s < x.atr, "до SL менше 1 ATR")]
+        ((x.close - sig["sl"]) * s < atr, "до SL менше 1 ATR")]
     details = [text for ok, text in checks if ok]
     return len(details), details
 
@@ -881,6 +979,12 @@ def stats_text(db):
     if not rows:
         return "📊 Сигналів ще немає."
     done = [r for r in rows if r["r"] is not None]
+
+    def safe_data(r):
+        try:
+            return json.loads(r["data"] or "{}")
+        except Exception:
+            return {}
 
     def block(items):
         closed = [r for r in items if r["r"] is not None]
@@ -906,11 +1010,14 @@ def stats_text(db):
             f"SL {count('SL')} · скасовано {count('INVALIDATED')} · прострочено {count('EXPIRED')} · "
             f"неоднозначні {count('AMBIGUOUS')}\n"
             f"Сума: {sum(r['r'] for r in done):+.2f}R · середній Score {np.mean([r['score'] for r in rows]):.0f}\n")
-    text += group("Сильні / слабкі", lambda r: ["Слабкі" if json.loads(r["data"]).get("weak") else "Сильні"])
+    text += group("Тип", lambda r: [
+        "Скальп" if safe_data(r).get("scalp")
+        else "Слабкий" if safe_data(r).get("weak")
+        else "Сильний"])
     text += group("LONG / SHORT", lambda r: [r["side"]])
     text += group("Сетапи", lambda r: [r["setup"]])
-    text += group("Біржі (таймфрейм 15m)", lambda r: [r["ex"]])
-    text += group("ШІ, що підтримали", lambda r: json.loads(r["data"])["agree"])
+    text += group("Біржі", lambda r: [r["ex"]])
+    text += group("ШІ, що підтримали", lambda r: safe_data(r).get("agree", []))
     text += group("Монети", lambda r: [r["symbol"].split("/")[0]])
     return text[:4000]
 
@@ -923,8 +1030,8 @@ def kb(*rows):
 
 MENU = kb([("🟢 LONG", "m:long"), ("🔴 SHORT", "m:short")],
           [("⭐ Best", "m:best"), ("🌍 Ринок", "m:market")],
-          [("🤖 AI", "m:ai"), ("👁 Watchlist", "m:watchlist")],
-          [("🗂 Історія", "m:history")])
+          [("⚡ Скальпи", "m:scalp"), ("🤖 AI", "m:ai")],
+          [("👁 Watchlist", "m:watchlist"), ("🗂 Історія", "m:history")])
 
 
 class App:
@@ -945,10 +1052,12 @@ class App:
         for _ in range(3):
             try:
                 if photo:
-                    await self.bot.send_photo(chat, BufferedInputFile(photo, "chart.png"), caption=text[:1000],
-                                              message_thread_id=thread, reply_markup=markup)
+                    await self.bot.send_photo(chat, BufferedInputFile(photo, "chart.png"),
+                                              caption=text[:1000], message_thread_id=thread,
+                                              reply_markup=markup)
                 else:
-                    await self.bot.send_message(chat, text, message_thread_id=thread, reply_markup=markup,
+                    await self.bot.send_message(chat, text, message_thread_id=thread,
+                                                reply_markup=markup,
                                                 disable_web_page_preview=True)
                 return True
             except TelegramRetryAfter as e:
@@ -962,27 +1071,31 @@ class App:
     async def load(self, market, symbol, tfs):
         frames, structs, price = {}, {}, None
         for tf, (df, p) in zip(tfs, await asyncio.gather(*(market.candles(symbol, t) for t in tfs))):
-            price = price or p  # з найменшого таймфрейму (найсвіжіша)
+            price = price or p
             if df is not None:
                 frames[tf], structs[tf] = df, structure(df)
         return frames, structs, price
 
     async def analyze(self, ex_id, symbol, cand=None, forced=False):
-        """Повертає текст результату; публікує сигнал, якщо він пройшов усі перевірки."""
         market = self.markets[ex_id]
-        frames, structs, price = await self.load(market, symbol, ["5m", "15m", "30m", "1h", "4h", "1d"])
+        frames, structs, price = await self.load(market, symbol,
+                                                 ["5m", "15m", "30m", "1h", "4h", "1d"])
         if not {"15m", "1h", "4h"} <= frames.keys():
             return "Недостатньо даних для аналізу."
         if not self.ai.available():
             return "NO TRADE: немає доступної ШІ-моделі (ключі або ліміти)."
-        cand = cand or screen(frames["15m"], structs["15m"]) or {"side": 0, "setup": "MANUAL", "tags": []}
+        cand = cand or screen(frames["15m"], structs["15m"]) or {
+            "side": 0, "setup": "MANUAL", "tags": []}
         atr = float(frames["15m"].atr.iloc[-1])
+        if np.isnan(atr) or atr <= 0:
+            return "NO TRADE: некоректний ATR."
         levels = level_table(frames, structs, price)
         coin = symbol.split("/")[0]
 
         data = {"price": price, "btc_context": self.btc.get(ex_id), "timeframes": {}, "LEVELS": levels}
-        keys = ["close", "ema9", "ema21", "ema50", "ema100", "ema200", "vwap", "rsi", "stoch_rsi", "cci",
-                "roc", "macd_hist", "adx", "supertrend", "rvol", "obv", "atr", "hvol", "bb_up", "bb_lo"]
+        keys = ["close", "ema9", "ema21", "ema50", "ema100", "ema200", "vwap", "rsi", "stoch_rsi",
+                "cci", "roc", "macd_hist", "adx", "supertrend", "rvol", "obv", "atr", "hvol",
+                "bb_up", "bb_lo"]
         for tf, df in frames.items():
             st, row = structs[tf], df.iloc[-1]
             data["timeframes"][tf] = {
@@ -1000,13 +1113,15 @@ class App:
         async with self.chart_lock:
             for tf in ("15m", "1h", "4h"):
                 images.append(await asyncio.to_thread(
-                    render, frames[tf], structs[tf], f"{coin}/USDT  {EXCHANGES[ex_id]['label']}  {tf}"))
+                    render, frames[tf], structs[tf],
+                    f"{coin}/USDT  {EXCHANGES[ex_id]['label']}  {tf}"))
 
-        compact = {**data, "ohlcv_15m": data["ohlcv_15m"][-12:], "ohlcv_1h": [], "timeframes": {
-            tf: {**v, "fvg": v["fvg"][-1:], "indicators": {
-                k: x for k, x in v["indicators"].items()
-                if k in ("close", "ema21", "ema50", "ema200", "vwap", "rsi", "macd_hist", "adx", "rvol", "atr")}}
-            for tf, v in data["timeframes"].items()}}
+        compact = {**data, "ohlcv_15m": data["ohlcv_15m"][-12:], "ohlcv_1h": [],
+                   "timeframes": {tf: {**v, "fvg": v["fvg"][-1:], "indicators": {
+                       k: x for k, x in v["indicators"].items()
+                       if k in ("close", "ema21", "ema50", "ema200", "vwap", "rsi",
+                                "macd_hist", "adx", "rvol", "atr")}}
+                       for tf, v in data["timeframes"].items()}}
         small = json.dumps(compact, separators=(",", ":"), default=float)
 
         providers = self.ai.available()
@@ -1014,7 +1129,8 @@ class App:
                                     data=small if p == "groq" else payload,
                                     images="" if p == "groq" else " and the attached 15m, 1h, 4h charts")
                    for p in providers}
-        answers = await asyncio.gather(*(self.ai.ask(p, prompts[p], () if p == "groq" else images)
+        answers = await asyncio.gather(*(self.ai.ask(p, prompts[p],
+                                                     () if p == "groq" else images)
                                          for p in providers))
         opinions = {p: o for p, a in zip(providers, answers) if (o := parse_opinion(a))}
         views = "\n".join(f"{p}: {o['direction']} ({o['confidence']}) {html.escape(o['why'])}"
@@ -1027,14 +1143,24 @@ class App:
             if not reason and score < int(self.db.get("min_score", "70")):
                 reason = f"Score {score} нижче порогу"
         weak_reason = None
+        scalp = False
         if reason and self.db.get("weak", "1") == "1":
-            alt = weak_plan(opinions, levels, price, atr)
+            alt = weak_plan(opinions, levels, price, atr, scalp=True)
             if alt:
                 score, parts, _, counter = quality(alt, frames, structs,
                                                    self.btc.get(ex_id, {}).get("bias", 0), cand)
                 if parts["Дані"] >= 3:
                     plan, weak_reason, reason = alt, reason, None
                     score = min(score, 69)
+                    scalp = True
+            if not plan:
+                alt = weak_plan(opinions, levels, price, atr, scalp=False)
+                if alt:
+                    score, parts, _, counter = quality(alt, frames, structs,
+                                                       self.btc.get(ex_id, {}).get("bias", 0), cand)
+                    if parts["Дані"] >= 3:
+                        plan, weak_reason, reason = alt, reason, None
+                        score = min(score, 69)
         if reason:
             log.info("NO TRADE %s %s: %s", ex_id, coin, reason)
             return f"⚪ <b>NO TRADE · {coin}</b>\n{reason}\n\n{views}"[:4000]
@@ -1044,7 +1170,6 @@ class App:
         if self.db.get("paused") == "1" and not forced:
             return "Публікацію зупинено (/resume)."
 
-        # перевірка, що поки думала ШІ, сигнал не запізнився
         _, live = await market.candles(symbol, "5m")
         s = 1 if plan["side"] == "LONG" else -1
         ref = plan["entry_hi"] if s == 1 else plan["entry_lo"]
@@ -1059,17 +1184,20 @@ class App:
             plan[key] = float(fmt(plan[key]))
         plan["tps"] = [float(fmt(t)) for t in plan["tps"]]
         now = time.time()
-        info = {**plan, "weak": bool(weak_reason), "weak_reason": weak_reason, "parts": parts, "counter": counter, "opinions": opinions, "tags": cand["tags"],
+        info = {**plan, "weak": bool(weak_reason), "weak_reason": weak_reason,
+                "scalp": scalp, "parts": parts, "counter": counter,
+                "opinions": opinions, "tags": cand["tags"],
                 "tf": {t: NAMES[st["bias"]] for t, st in structs.items()}}
-        # повторна перевірка: ручний і автоматичний аналіз могли йти паралельно
         if self.db.q(open_sql, ex_id, symbol):
             return f"По {coin} вже є відкритий сценарій."
         sid = self.db.add(
             created=now, ex=ex_id, symbol=symbol, side=plan["side"], kind=plan["kind"],
             setup=cand["setup"], status="ACTIVE" if market_now else "WAITING",
             entry_lo=plan["entry_lo"], entry_hi=plan["entry_hi"], sl=plan["sl"],
-            tps=json.dumps(plan["tps"]), score=score, data=json.dumps(info, ensure_ascii=False),
-            entry_ts=int(now * 1000) if market_now else None, fill=live if market_now else None,
+            tps=json.dumps(plan["tps"]), score=score,
+            data=json.dumps(info, ensure_ascii=False),
+            entry_ts=int(now * 1000) if market_now else None,
+            fill=live if market_now else None,
             next_ts=(int(now // 60) + 1) * 60_000)
 
         async with self.chart_lock:
@@ -1077,13 +1205,19 @@ class App:
                 png = await asyncio.to_thread(render, frames[tf], structs[tf],
                                               f"#{sid} {plan['side']} {coin} {tf}", plan)
                 (ROOT / "charts" / f"{sid}_{tf}.png").write_bytes(png)
-        thread = EXCHANGES[ex_id]["signals"]
+
+        # Скальпи і слабкі -> SCALP_THREAD (1161); сильні -> топік біржі
+        if weak_reason or scalp:
+            thread = SCALP_THREAD
+        else:
+            thread = EXCHANGES[ex_id]["signals"]
         photo = (ROOT / "charts" / f"{sid}_15m.png").read_bytes()
-        mark = " · ⚠️ СЛАБКИЙ" if weak_reason else ""
+        mark = " · ⚡ 50/50" if scalp else (" · ⚠️ СЛАБКИЙ" if weak_reason else "")
         await self.send(f"{'🟢' if s == 1 else '🔴'} <b>{plan['side']} {coin}</b> · #{sid}{mark}",
                         thread, photo=photo)
-        await self.send(self.card(sid), thread, kb([("🔍 Деталі", f"d:{sid}"), ("📈 Графіки", f"c:{sid}")]))
-        return f"✅ Опубліковано сигнал #{sid} {plan['side']} {coin}"
+        await self.send(self.card(sid), thread,
+                        kb([("🔍 Деталі", f"d:{sid}"), ("📈 Графіки", f"c:{sid}")]))
+        return f"✅ Опубліковано сигнал #{sid} {plan['side']} {coin} (топік {thread})"
 
     def card(self, sid):
         r = self.db.q("SELECT * FROM signals WHERE id=?", sid)[0]
@@ -1093,15 +1227,27 @@ class App:
         kind = "IMMEDIATE SETUP" if r["kind"] == "MARKET" else f"WAIT FOR ENTRY ({r['kind']})"
         tps = "\n".join(f"TP{i}: <code>{t:g}</code> (1:{rr}) · {src}"
                         for i, (t, rr, src) in enumerate(zip(d["tps"], d["rr"], d["tp_src"]), 1))
-        ops = "\n".join(f"{p}: {o['direction']} {o['confidence']}" for p, o in d["opinions"].items())
+        ops = "\n".join(f"{p}: {o['direction']} {o['confidence']}"
+                        for p, o in d["opinions"].items())
         weak = d.get("weak")
-        title = f"⚠️ <b>СЛАБКИЙ СИГНАЛ #{sid}</b>" if weak else f"🚨 <b>AI MARKET SIGNAL #{sid}</b>"
-        note = ""
-        if weak:
+        scalp = d.get("scalp")
+        if scalp:
+            title = f"⚡ <b>ШВИДКА УГОДА #{sid}</b> · 50/50"
+            grade = "Скальп"
+            note = ("⚡ <b>Короткострокова угода 50/50</b>\n"
+                    "Ціль — невеликий плюс (0.3–0.8%). Вихід на TP1. "
+                    f"Не тримати довше {SCALP_TTL // 60} хв. "
+                    "Ризик і прибуток приблизно рівні. "
+                    "Ризикуйте сумою, яку готові втратити.\n\n")
+        elif weak:
+            title = f"⚠️ <b>СЛАБКИЙ СИГНАЛ #{sid}</b>"
             grade = "Слабкий"
             note = (f"❗ Чому слабкий: {html.escape(d['weak_reason'])}\n"
                     "⚡ Швидкий тейк: закрити всю позицію на TP1, SL ставити обов'язково. "
                     f"Тримати не довше {WEAK_TTL // 3600} год. Ризикуйте меншою сумою.\n\n")
+        else:
+            title = f"🚨 <b>AI MARKET SIGNAL #{sid}</b>"
+            note = ""
         return (f"{title}\n"
                 f"{r['symbol'].split(':')[0]} · {EXCHANGES[r['ex']]['label']} · <b>{r['side']}</b>\n"
                 f"{datetime.fromtimestamp(r['created'], TZ):%d.%m.%Y %H:%M}\n\n{note}"
@@ -1125,14 +1271,17 @@ class App:
         ops = "\n\n".join(f"<b>{p}</b>: {o['direction']} {o['confidence']}\n{e(o['why'])}"
                           for p, o in d["opinions"].items())
         parts = ", ".join(f"{k} {v}" for k, v in d["parts"].items())
-        return (f"<b>#{sid}</b> · статус {rows[0]['status']}\n\n<b>Чому цей напрямок:</b> {e(d['why'])}\n\n"
-                f"<b>Чому не протилежний:</b> {e(d['why_not'])}\n\n<b>Ризики:</b> {e(d['risks'])}\n\n"
+        return (f"<b>#{sid}</b> · статус {rows[0]['status']}\n\n"
+                f"<b>Чому цей напрямок:</b> {e(d['why'])}\n\n"
+                f"<b>Чому не протилежний:</b> {e(d['why_not'])}\n\n"
+                f"<b>Ризики:</b> {e(d['risks'])}\n\n"
                 f"{ops}\n\n<b>Складові оцінки:</b> {parts}")[:4000]
 
     # ---------- Цикли ----------
     async def scan_once(self):
         watch = [r["coin"] for r in self.db.q("SELECT coin FROM watch")]
-        queue = []
+        self.scanner.clear()
+        queue = {}
         for ex_id, market in self.markets.items():
             try:
                 await market.refresh_symbols(watch)
@@ -1140,10 +1289,13 @@ class App:
                 frame, _ = await market.candles("BTC/USDT:USDT", "15m")
                 move = float((frame.close.iloc[-1] - frame.close.iloc[-5]) / frame.atr.iloc[-1])
                 self.btc[ex_id] = {
-                    "bias": structs["1h"]["bias"], "structure": {t: NAMES[s["bias"]] for t, s in structs.items()},
-                    "move_1h_atr": round(move, 2), "volatility": round(float(frame.hvol.iloc[-1]), 3),
-                    "strong_move": abs(move) > 2.5, "price": float(frame.close.iloc[-1])}
-                if abs(move) > 2.5:  # під час різкого руху BTC він важливіший за старшу структуру
+                    "bias": structs["1h"]["bias"],
+                    "structure": {t: NAMES[s["bias"]] for t, s in structs.items()},
+                    "move_1h_atr": round(move, 2),
+                    "volatility": round(float(frame.hvol.iloc[-1]), 3),
+                    "strong_move": abs(move) > 2.5,
+                    "price": float(frame.close.iloc[-1])}
+                if abs(move) > 2.5:
                     self.btc[ex_id]["bias"] = 1 if move > 0 else -1
             except Exception as e:
                 self.errors += 1
@@ -1156,15 +1308,15 @@ class App:
                     if df is None or len(df) < 210:
                         return
                     cand = screen(df, structure(df))
-                    self.scanner.pop((ex_id, symbol), None)
                     if cand:
                         cand["candle"] = float(df.ts.iloc[-1])
                         self.scanner[(ex_id, symbol)] = cand
                         age = time.time() - cand["candle"] / 1000 - 900
                         last = self.analyzed.get((ex_id, symbol), (0, 0))
                         busy = self.db.q(STRONG_OPEN, ex_id, symbol)
-                        if age < 600 and not busy and last[1] != cand["candle"] and time.time() - last[0] > REANALYZE_SEC:
-                            queue.append((cand["priority"], ex_id, symbol, cand))
+                        if age < 600 and not busy and last[1] != cand["candle"] and \
+                                time.time() - last[0] > REANALYZE_SEC:
+                            queue[(ex_id, symbol)] = (cand["priority"], ex_id, symbol, cand)
                 except Exception as e:
                     self.errors += 1
                     log.warning("scan %s %s: %s", ex_id, symbol, safe_error(e))
@@ -1174,7 +1326,7 @@ class App:
         if self.db.get("paused") != "1" and self.ai.available():
             self.auto_calls = [t for t in self.auto_calls if time.time() - t < 3600]
             free = max(0, min(MAX_AI_PER_CYCLE, AI_PER_HOUR - len(self.auto_calls)))
-            for _, ex_id, symbol, cand in sorted(queue, key=lambda q: -q[0])[:free]:
+            for _, ex_id, symbol, cand in sorted(queue.values(), key=lambda q: -q[0])[:free]:
                 self.auto_calls.append(time.time())
                 self.analyzed[(ex_id, symbol)] = (time.time(), cand["candle"])
                 try:
@@ -1191,16 +1343,18 @@ class App:
         rows = await market.history(sig["symbol"], "1m", sig["next_ts"])
         closed = [c for c in rows if c[0] + 60_000 <= time.time() * 1000]
         events = advance(sig, closed)
-        self.db.save(sig["id"], **{k: sig[k] for k in ("status", "entry_ts", "fill", "hits", "next_ts", "closed", "r")})
+        self.db.save(sig["id"], **{k: sig[k] for k in
+                                   ("status", "entry_ts", "fill", "hits", "next_ts", "closed", "r")})
         coin = sig["symbol"].split("/")[0]
         words = {"ENTRY": "📥 Вхід досягнуто, сценарій активний", "SL": "❌ Stop Loss",
                  "INVALIDATED": "🚫 Сценарій скасовано", "EXPIRED": "⏳ Термін дії минув",
                  "AMBIGUOUS": "❔ TP і SL в одній 1m свічці, результат неоднозначний",
                  "TP1": "✅ TP1", "TP2": "✅ TP2", "TP3": "✅ TP3"}
+        d = json.loads(sig.get("data") or "{}")
+        thread = SCALP_THREAD if (d.get("scalp") or d.get("weak")) else EXCHANGES[sig["ex"]]["results"]
         for event in events:
             r = f"\nРезультат: {sig['r']:+.2f}R" if sig["closed"] and sig["r"] is not None else ""
-            await self.send(f"{words[event]}\n#{sig['id']} {sig['side']} {coin}{r}",
-                            EXCHANGES[sig["ex"]]["results"])
+            await self.send(f"{words[event]}\n#{sig['id']} {sig['side']} {coin}{r}", thread)
         if not sig["closed"] and sig["entry_ts"] and time.time() - sig["threat_check"] >= 900:
             await self.check_threat(sig)
 
@@ -1216,10 +1370,11 @@ class App:
         verdict = ""
         for p in [p for p in ("gemini", "groq", "grok") if p in self.ai.available()]:
             raw = await self.ai.ask(p, (
-                f"Open {sig['side']} {sig['symbol']}: fill {sig['fill']}, SL {sig['sl']}, TPs {sig['tps']}, "
-                f"price {price}. Warning signs: {details}. Last 15m OHLCV: "
-                f"{frames['15m'][COLS[1:]].tail(30).values.tolist()}. How real is the reversal threat? "
-                'Return JSON only: {"threat":0-100,"reason":"short, in Ukrainian"}'))
+                f"Open {sig['side']} {sig['symbol']}: fill {sig['fill']}, SL {sig['sl']}, "
+                f"TPs {sig['tps']}, price {price}. Warning signs: {details}. "
+                f"Last 15m OHLCV: {frames['15m'][COLS[1:]].tail(30).values.tolist()}. "
+                'How real is the reversal threat? Return JSON only: '
+                '{"threat":0-100,"reason":"short, in Ukrainian"}'))
             try:
                 threat, reason = int(raw["threat"]), str(raw["reason"])[:300]
             except (TypeError, KeyError, ValueError):
@@ -1230,9 +1385,11 @@ class App:
             break
         self.db.save(sig["id"], threat=score)
         pnl = (price - sig["fill"]) / sig["fill"] * 100 * (1 if sig["side"] == "LONG" else -1)
+        d = json.loads(sig.get("data") or "{}")
+        thread = SCALP_THREAD if (d.get("scalp") or d.get("weak")) else EXCHANGES[sig["ex"]]["results"]
         await self.send(f"⚠️ <b>Загроза позиції #{sig['id']}</b> ({score}/6)\nP&L: {pnl:+.2f}%\n• "
                         + "\n• ".join(details) + verdict + "\n\nРішення про закриття за вами.",
-                        EXCHANGES[sig["ex"]]["results"])
+                        thread)
 
     async def track_loop(self):
         while True:
@@ -1250,7 +1407,7 @@ class App:
             await asyncio.sleep(TRACK_SEC)
 
     async def scan_loop(self):
-        while True:  # 24/7, без робочих годин
+        while True:
             try:
                 await self.scan_once()
             except Exception as e:
@@ -1275,11 +1432,17 @@ class App:
                 f"\n<b>{k}</b>: {', '.join(v[:12])}" for k, v in groups.items()) or "Кандидатів немає.")
         if name == "ai":
             return "🤖 <b>AI</b>\n" + "\n".join(
-                f"{p} ({MODELS[p]}): {self.ai.status[p]} · {self.ai.used(p)}/{DAILY_LIMIT[p]}" for p in KEYS
-            ) + "\n\nРучний аналіз: /analysis BTC"
+                f"{p} ({MODELS[p]}): {self.ai.status[p]} · {self.ai.used(p)}/{DAILY_LIMIT[p]}"
+                for p in KEYS) + "\n\nРучний аналіз: /analysis BTC"
         if name == "watchlist":
             coins = ", ".join(r["coin"] for r in self.db.q("SELECT coin FROM watch")) or "порожньо"
             return f"👁 Watchlist: {coins}\n/watchlist add PEPE\n/watchlist del PEPE"
+        if name == "scalp":
+            rows = self.db.q("SELECT * FROM signals WHERE closed IS NULL "
+                             "AND data LIKE '%\"scalp\": true%' ORDER BY id DESC LIMIT 10")
+            return "⚡ <b>Швидкі угоди (50/50)</b>\n" + ("\n".join(
+                f"#{r['id']} {r['side']} {r['symbol'].split('/')[0]} · {r['status']} · {r['score']}"
+                for r in rows) or "Швидких угод немає.")
         where = {"long": "closed IS NULL AND side='LONG'", "short": "closed IS NULL AND side='SHORT'",
                  "signals": "closed IS NULL", "best": "closed IS NULL", "history": "1"}[name]
         order = "score DESC" if name == "best" else "id DESC"
@@ -1297,16 +1460,28 @@ class App:
         @router.message(Command("start"))
         async def start(m: Message):
             await m.answer("📡 <b>AI Signal Analyzer</b> (24/7, без автоторгівлі)\n"
-                           "/signals /long /short /scanner /market /analysis /watchlist /history "
-                           "/stats /daily /settings /pause /resume", reply_markup=MENU)
+                           "/signals /long /short /scalp /scanner /market /analysis /watchlist "
+                           "/history /stats /daily /settings /pause /resume /health",
+                           reply_markup=MENU)
 
-        @router.message(Command("signals", "long", "short", "scanner", "market", "history"))
+        @router.message(Command("signals", "long", "short", "scalp", "scanner", "market", "history"))
         async def views(m: Message, command: CommandObject):
             await m.answer(self.view(command.command)[:4000])
 
         @router.message(Command("stats", "daily"))
         async def stats(m: Message):
             await m.answer(stats_text(self.db))
+
+        @router.message(Command("health"))
+        async def health(m: Message):
+            ago = f"{time.time() - self.cycle_at:.0f} с тому" if self.cycle_at else "ще не завершено"
+            await m.answer(
+                f"🩺 <b>Health</b>\n"
+                f"Останній скан: {ago}\n"
+                f"Помилок: {self.errors}\n"
+                f"Кандидатів: {len(self.scanner)}\n"
+                f"AI: {', '.join(f'{p}={self.ai.status[p]}' for p in KEYS)}\n"
+                f"Ліміти: {', '.join(f'{p}={self.ai.used(p)}/{DAILY_LIMIT[p]}' for p in KEYS)}")
 
         @router.message(Command("analysis"))
         async def analysis(m: Message, command: CommandObject):
@@ -1316,8 +1491,11 @@ class App:
             base = args[0].split("/")[0].split(":")[0]
             if base.endswith("USDT") and len(base) > 4:
                 base = base[:-4]
+            if not base.isalnum():
+                return await m.answer("Некоректна назва монети.")
             symbol = f"{base}/USDT:USDT"
-            ex_ids = [args[1].lower()] if len(args) > 1 and args[1].lower() in self.markets else ["okx", "bingx"]
+            ex_ids = ([args[1].lower()] if len(args) > 1 and args[1].lower() in self.markets
+                      else ["okx", "bingx"])
             await m.answer("⏳ Аналізую…")
             for idx, ex_id in enumerate(ex_ids):
                 try:
@@ -1339,7 +1517,8 @@ class App:
                 if coin.endswith("USDT") and len(coin) > 4:
                     coin = coin[:-4]
                 if coin.isalnum():
-                    sql = "INSERT OR IGNORE INTO watch VALUES(?)" if args[0] == "ADD" else "DELETE FROM watch WHERE coin=?"
+                    sql = ("INSERT OR IGNORE INTO watch VALUES(?)" if args[0] == "ADD"
+                           else "DELETE FROM watch WHERE coin=?")
                     self.db.q(sql, coin)
                     for market in self.markets.values():
                         market.symbols_at = 0
@@ -1371,7 +1550,8 @@ class App:
             await q.answer()
             kind, _, value = (q.data or "").partition(":")
             thread = q.message.message_thread_id if q.message.is_topic_message else None
-            if kind == "m" and value in ("long", "short", "best", "market", "ai", "watchlist", "history"):
+            if kind == "m" and value in ("long", "short", "best", "market", "ai",
+                                         "watchlist", "history", "scalp"):
                 await self.send(self.view(value)[:4000], thread)
             elif kind == "d" and value.isdigit():
                 await self.send(self.details(int(value)), thread)
@@ -1388,9 +1568,11 @@ class App:
         dp.include_router(self.router())
         async with aiohttp.ClientSession() as session:
             self.ai.session = session
-            tasks = [asyncio.create_task(self.scan_loop()), asyncio.create_task(self.track_loop())]
+            tasks = [asyncio.create_task(self.scan_loop()),
+                     asyncio.create_task(self.track_loop())]
             try:
-                await self.send("🚀 Бот запущено. Режим 24/7, тільки сигнали.", EXCHANGES["okx"]["signals"])
+                await self.send("🚀 Бот запущено. Режим 24/7, тільки сигнали.",
+                                EXCHANGES["okx"]["signals"])
                 await dp.start_polling(self.bot)
             finally:
                 for t in tasks:
@@ -1403,7 +1585,7 @@ class App:
 
 async def main():
     if not TOKEN or not CHAT_ID:
-        sys.exit("Заповніть TELEGRAM_TOKEN і CHAT_ID у блоці КОНФІГ прямо в коді")
+        sys.exit("Заповніть TELEGRAM_TOKEN і CHAT_ID у .env")
     await App().run()
 
 
